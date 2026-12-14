@@ -152,21 +152,41 @@ if ! echo "$response_body" | python3 -m json.tool &> /dev/null; then
     exit 1
 fi
 
-# Parse the response to get organization names and details
+# Parse the response to get organization names and details.
+# Exchange versions differ in shape here: GET /orgs may return an object
+# mapping org id -> org object ({"orgs": {"root": {...}, ...}}), a bare
+# array of org ids (["root", ...], as printed by `hzn exchange org list`),
+# or {"orgs": [...]}. Handle all of them instead of assuming the object
+# shape (issue #25: array shape silently parsed as 0 orgs).
+org_names=()
 if [ "$JQ_AVAILABLE" = true ]; then
-    # Use jq for better JSON parsing
-    org_names=()
     while IFS= read -r org; do
         [ -n "$org" ] && org_names+=("$org")
-    done < <(echo "$response_body" | jq -r '.orgs | keys[]' 2>/dev/null || echo "")
-    total_orgs=$(echo "$response_body" | jq -r '.orgs | length' 2>/dev/null || echo "0")
+    done < <(echo "$response_body" | jq -r '
+        (if type == "array" then .[]
+         elif (.orgs | type) == "array" then .orgs[]
+         elif (.orgs | type) == "object" then (.orgs | keys[])
+         else empty end)
+        | if type == "object" then (.orgId // .id // .name // empty) else . end
+    ' 2>/dev/null || echo "")
 else
     # Fallback to basic parsing without jq
-    org_names=()
     while IFS= read -r org; do
         [ -n "$org" ] && org_names+=("$org")
-    done < <(echo "$response_body" | python3 -c "import sys, json; data=json.load(sys.stdin); print('\n'.join(data.get('orgs', {}).keys()))" 2>/dev/null || echo "")
-    total_orgs=${#org_names[@]}
+    done < <(echo "$response_body" | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+orgs = data if isinstance(data, list) else data.get('orgs', {})
+items = list(orgs.keys()) if isinstance(orgs, dict) else list(orgs)
+names = [(o.get('orgId') or o.get('id') or o.get('name')) if isinstance(o, dict) else o for o in items]
+print('\n'.join(str(n) for n in names if n))
+" 2>/dev/null || echo "")
+fi
+total_orgs=${#org_names[@]}
+
+if [ "$JSON_ONLY" = false ] && [ "$total_orgs" -eq 0 ]; then
+    print_warning "No organizations were parsed from the API response; the response shape may be unrecognized"
+    echo ""
 fi
 
 # Check if user has access to all organizations (skip in JSON-only mode)
@@ -187,10 +207,13 @@ if [ "$JSON_ONLY" = false ]; then
         org_response=$(curl -sS -k -w "\n%{http_code}" -u "$FULL_AUTH" "${BASE_URL}/orgs/${org}" 2>&1)
         org_http_code=$(echo "$org_response" | tail -n1)
         
+        # NOTE: do not use ((var++)) here. With set -e, post-increment of a
+        # 0-valued counter evaluates to 0, the arithmetic command exits 1,
+        # and the script dies silently on the first org (issue #25).
         if [ "$org_http_code" -eq 200 ]; then
-            ((accessible_orgs++))
+            accessible_orgs=$((accessible_orgs + 1))
         else
-            ((inaccessible_orgs++))
+            inaccessible_orgs=$((inaccessible_orgs + 1))
             access_errors+=("$org (HTTP $org_http_code)")
         fi
     done
